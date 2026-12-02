@@ -3,6 +3,9 @@
   "name": "salao-essencial",
   "main": "worker/index.ts",
   "compatibility_date": "2026-11-18",
+  "observability": {
+    "enabled": true
+  },
   "workers_dev": true,
   "routes": [
     {

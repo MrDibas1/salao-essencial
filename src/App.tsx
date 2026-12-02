@@ -92,27 +92,57 @@ const MainApp: React.FC = () => {
     reloadData();
     triggerCloudSync();
 
-    // 1. Sincroniza imediatamente ao focar na janela / aba (ex: voltou do celular para o PC)
+    // 1. Sincroniza ao focar, voltar para a aba ou recuperar conexão
     const handleFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
         triggerCloudSync();
       }
     };
+    const handleOnline = () => {
+      triggerCloudSync();
+    };
 
     window.addEventListener('focus', handleFocusOrVisible);
+    window.addEventListener('online', handleOnline);
     document.addEventListener('visibilitychange', handleFocusOrVisible);
 
-    // 2. Heartbeat suave a cada 25 segundos enquanto a página estiver aberta e visível
+    // 2. Sincronização imediata entre abas no mesmo navegador
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('essencial_sync_channel');
+        bc.onmessage = () => {
+          setClients(StorageService.getAllClientsRaw());
+          setAppointments(StorageService.getAppointments());
+          setProducts(StorageService.getProducts());
+          setSettings(StorageService.getSettings());
+        };
+      }
+    } catch {
+      bc = null;
+    }
+
+    const unsubscribe = StorageService.subscribeToExternalUpdates(() => {
+      setClients(StorageService.getAllClientsRaw());
+      setAppointments(StorageService.getAppointments());
+      setProducts(StorageService.getProducts());
+      setSettings(StorageService.getSettings());
+    });
+
+    // 3. Rede de segurança a cada 60 segundos enquanto a página estiver aberta e visível
     const heartbeatId = setInterval(() => {
       if (document.visibilityState === 'visible') {
         triggerCloudSync();
       }
-    }, 25000);
+    }, 60000);
 
     return () => {
       window.removeEventListener('focus', handleFocusOrVisible);
+      window.removeEventListener('online', handleOnline);
       document.removeEventListener('visibilitychange', handleFocusOrVisible);
       clearInterval(heartbeatId);
+      unsubscribe();
+      bc?.close();
     };
   }, [reloadData, triggerCloudSync]);
 

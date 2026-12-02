@@ -7,7 +7,51 @@ const STORAGE_KEYS = {
   PRODUCTS: 'essencial_products_v1',
   SETTINGS: 'essencial_settings_v1',
   INITIALIZED: 'essencial_initialized_v1',
+  SYNC_CURSOR: 'essencial_sync_cursor_v1',
+  SYNC_ETAG: 'essencial_sync_etag_v1',
 };
+
+let inFlightSync: Promise<{ success: boolean; updated: boolean }> | null = null;
+const syncListeners = new Set<() => void>();
+
+function notifySyncListeners(): void {
+  syncListeners.forEach((cb) => {
+    try {
+      cb();
+    } catch {
+      // Ignora erro em listener isolado
+    }
+  });
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel('essencial_sync_channel');
+      ch.postMessage({ type: 'updated', ts: Date.now() });
+      ch.close();
+    }
+  } catch {
+    // Ignora se BroadcastChannel não estiver disponível
+  }
+}
+
+function mergeById<T extends { id: string }>(
+  existing: T[],
+  upserts: T[] = [],
+  deletedIds: string[] = []
+): T[] {
+  const deletedSet = new Set(deletedIds);
+  const map = new Map<string, T>();
+  for (const item of existing) {
+    if (!deletedSet.has(item.id)) {
+      map.set(item.id, item);
+    }
+  }
+  for (const item of upserts) {
+    if (!deletedSet.has(item.id)) {
+      map.set(item.id, item);
+    }
+  }
+  return Array.from(map.values());
+}
 
 // Helper: safe JSON parsing
 function loadFromStorage<T>(key: string, fallback: T): T {
@@ -72,51 +116,156 @@ export const StorageService = {
   },
 
   // -------------------------------------------------------------
-  // SINCRONIZAÇÃO EM NUVEM (CLOUDFLARE D1)
+  // SINCRONIZAÇÃO EM NUVEM (CLOUDFLARE D1) — Incremental + ETag/304
   // -------------------------------------------------------------
-  async syncWithCloud(): Promise<{ success: boolean; updated: boolean }> {
-    try {
-      const res = await fetchWithTimeout(`/api/sync?_t=${Date.now()}`);
-      if (!res.ok) return { success: false, updated: false };
-      const json: any = await res.json();
-      if (!json.success || !json.data) return { success: false, updated: false };
+  subscribeToExternalUpdates(callback: () => void): () => void {
+    syncListeners.add(callback);
+    return () => syncListeners.delete(callback);
+  },
 
-      const cloudData = json.data;
-      let hasUpdate = false;
+  async syncWithCloud(options: { full?: boolean } = {}): Promise<{ success: boolean; updated: boolean }> {
+    if (inFlightSync && !options.full) {
+      return inFlightSync;
+    }
 
-      // Sincroniza produtos oficiais do D1
-      if (Array.isArray(cloudData.products)) {
-        if (cloudData.products.length > 0) {
-          saveToStorage(STORAGE_KEYS.PRODUCTS, cloudData.products);
-          hasUpdate = true;
-        } else {
-          saveToStorage(STORAGE_KEYS.PRODUCTS, DEMO_PRODUCTS);
-          hasUpdate = true;
+    const run = (async (): Promise<{ success: boolean; updated: boolean }> => {
+      try {
+        const hasLocalData = localStorage.getItem(STORAGE_KEYS.CLIENTS) !== null;
+        const savedCursor = !options.full && hasLocalData ? localStorage.getItem(STORAGE_KEYS.SYNC_CURSOR) : null;
+        const savedEtag = !options.full && hasLocalData ? localStorage.getItem(STORAGE_KEYS.SYNC_ETAG) : null;
+
+        const endpoint = savedCursor
+          ? `/api/sync?since=${encodeURIComponent(savedCursor)}`
+          : '/api/sync';
+
+        const headers: Record<string, string> = {};
+        if (savedEtag) {
+          headers['If-None-Match'] = savedEtag;
         }
-      }
 
-      // Sincroniza clientes (reflete estado real do D1)
-      if (Array.isArray(cloudData.clients)) {
-        saveToStorage(STORAGE_KEYS.CLIENTS, cloudData.clients);
-        hasUpdate = true;
-      }
+        const res = await fetchWithTimeout(endpoint, {
+          cache: 'no-store',
+          headers,
+        });
 
-      // Sincroniza atendimentos (reflete estado real do D1)
-      if (Array.isArray(cloudData.appointments)) {
-        saveToStorage(STORAGE_KEYS.APPOINTMENTS, cloudData.appointments);
-        hasUpdate = true;
-      }
+        // Nada mudou no servidor desde o último ETag -> 0 bytes transferidos
+        if (res.status === 304) {
+          return { success: true, updated: false };
+        }
 
-      // Sincroniza configurações
-      if (cloudData.settings) {
-        saveToStorage(STORAGE_KEYS.SETTINGS, cloudData.settings);
-        hasUpdate = true;
-      }
+        if (!res.ok) return { success: false, updated: false };
 
-      return { success: true, updated: hasUpdate };
+        const responseEtag = res.headers.get('ETag');
+        const json: any = await res.json();
+        if (!json.success || !json.data) return { success: false, updated: false };
+
+        const cloudData = json.data;
+        let hasUpdate = false;
+
+        if (json.incremental && savedCursor) {
+          const deletedClients: string[] = cloudData.deletedIds?.clients || [];
+          const deletedApts: string[] = cloudData.deletedIds?.appointments || [];
+          const deletedProds: string[] = cloudData.deletedIds?.products || [];
+
+          const upsertedClients: Client[] = Array.isArray(cloudData.clients) ? cloudData.clients : [];
+          const upsertedApts: Appointment[] = Array.isArray(cloudData.appointments) ? cloudData.appointments : [];
+          const upsertedProds: Product[] = Array.isArray(cloudData.products) ? cloudData.products : [];
+
+          if (upsertedClients.length > 0 || deletedClients.length > 0) {
+            const mergedClients = mergeById(this.getAllClientsRaw(), upsertedClients, deletedClients);
+            saveToStorage(STORAGE_KEYS.CLIENTS, mergedClients);
+            hasUpdate = true;
+          }
+
+          if (upsertedApts.length > 0 || deletedApts.length > 0) {
+            const currentApts = loadFromStorage<Appointment[]>(STORAGE_KEYS.APPOINTMENTS, []);
+            const mergedApts = mergeById(currentApts, upsertedApts, deletedApts);
+            saveToStorage(STORAGE_KEYS.APPOINTMENTS, mergedApts);
+            hasUpdate = true;
+          }
+
+          if (upsertedProds.length > 0 || deletedProds.length > 0) {
+            const currentProds = loadFromStorage<Product[]>(STORAGE_KEYS.PRODUCTS, []);
+            const mergedProds = mergeById(currentProds, upsertedProds, deletedProds);
+            saveToStorage(STORAGE_KEYS.PRODUCTS, mergedProds.length > 0 ? mergedProds : DEMO_PRODUCTS);
+            hasUpdate = true;
+          }
+
+          if (cloudData.settings) {
+            saveToStorage(STORAGE_KEYS.SETTINGS, cloudData.settings);
+            hasUpdate = true;
+          }
+        } else {
+          // Sincronização completa (primeira carga ou fallback)
+          if (Array.isArray(cloudData.products)) {
+            if (cloudData.products.length > 0) {
+              saveToStorage(STORAGE_KEYS.PRODUCTS, cloudData.products);
+            } else {
+              saveToStorage(STORAGE_KEYS.PRODUCTS, DEMO_PRODUCTS);
+            }
+            hasUpdate = true;
+          }
+
+          if (Array.isArray(cloudData.clients)) {
+            saveToStorage(STORAGE_KEYS.CLIENTS, cloudData.clients);
+            hasUpdate = true;
+          }
+
+          if (Array.isArray(cloudData.appointments)) {
+            saveToStorage(STORAGE_KEYS.APPOINTMENTS, cloudData.appointments);
+            hasUpdate = true;
+          }
+
+          if (cloudData.settings) {
+            saveToStorage(STORAGE_KEYS.SETTINGS, cloudData.settings);
+            hasUpdate = true;
+          }
+        }
+
+        if (typeof json.cursor === 'string' && json.cursor.length > 0) {
+          localStorage.setItem(STORAGE_KEYS.SYNC_CURSOR, json.cursor);
+        }
+        if (responseEtag) {
+          localStorage.setItem(STORAGE_KEYS.SYNC_ETAG, responseEtag);
+        }
+
+        if (hasUpdate) {
+          notifySyncListeners();
+        }
+
+        return { success: true, updated: hasUpdate };
+      } catch (err) {
+        console.warn('Sincronização Cloudflare D1 em segundo plano indisponível/offline:', err);
+        return { success: false, updated: false };
+      } finally {
+        inFlightSync = null;
+      }
+    })();
+
+    if (!options.full) {
+      inFlightSync = run;
+    }
+    return run;
+  },
+
+  async syncAfterMutation(
+    url: string,
+    options: RequestInit,
+    errorLabel: string,
+    onCloudSynced?: (ok: boolean) => void
+  ): Promise<void> {
+    notifySyncListeners();
+    try {
+      const res = await fetchWithTimeout(url, options);
+      if (res.ok) {
+        onCloudSynced?.(true);
+        await this.syncWithCloud();
+      } else {
+        onCloudSynced?.(false);
+      }
     } catch (err) {
-      console.warn('Sincronização Cloudflare D1 em segundo plano indisponível/offline:', err);
-      return { success: false, updated: false };
+      console.warn(`${errorLabel}:`, err);
+      onCloudSynced?.(false);
     }
   },
 
@@ -133,6 +282,9 @@ export const StorageService = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (res.ok) {
+        await this.syncWithCloud();
+      }
       return res.ok;
     } catch {
       return false;
@@ -173,23 +325,16 @@ export const StorageService = {
     clients.unshift(newClient);
     saveToStorage(STORAGE_KEYS.CLIENTS, clients);
 
-    // Salva na nuvem Cloudflare D1
-    fetchWithTimeout('/api/clients', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newClient),
-    })
-      .then((res) => {
-        if (res.ok) {
-          onCloudSynced?.(true);
-        } else {
-          onCloudSynced?.(false);
-        }
-      })
-      .catch((err) => {
-        console.warn('Erro ao salvar cliente no D1:', err);
-        onCloudSynced?.(false);
-      });
+    void this.syncAfterMutation(
+      '/api/clients',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newClient),
+      },
+      'Erro ao salvar cliente no D1',
+      onCloudSynced
+    );
 
     return newClient;
   },
@@ -205,6 +350,7 @@ export const StorageService = {
       throw new Error(`Cliente com ID ${id} não encontrada.`);
     }
 
+    const previousName = clients[index].name;
     const updated: Client = {
       ...clients[index],
       ...updates,
@@ -214,7 +360,7 @@ export const StorageService = {
     saveToStorage(STORAGE_KEYS.CLIENTS, clients);
 
     // Se o nome da cliente mudou, atualiza nos atendimentos para manter consistência
-    if (updates.name && updates.name !== clients[index].name) {
+    if (updates.name && updates.name !== previousName) {
       const appointments = this.getAppointments();
       let changed = false;
       const updatedAppointments = appointments.map((apt) => {
@@ -229,23 +375,16 @@ export const StorageService = {
       }
     }
 
-    // Atualiza na nuvem Cloudflare D1
-    fetchWithTimeout('/api/clients', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updated),
-    })
-      .then((res) => {
-        if (res.ok) {
-          onCloudSynced?.(true);
-        } else {
-          onCloudSynced?.(false);
-        }
-      })
-      .catch((err) => {
-        console.warn('Erro ao atualizar cliente no D1:', err);
-        onCloudSynced?.(false);
-      });
+    void this.syncAfterMutation(
+      '/api/clients',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      },
+      'Erro ao atualizar cliente no D1',
+      onCloudSynced
+    );
 
     return updated;
   },
@@ -258,15 +397,12 @@ export const StorageService = {
     const appointments = this.getAppointments().filter((apt) => apt.clientId !== id);
     saveToStorage(STORAGE_KEYS.APPOINTMENTS, appointments);
 
-    // Exclui na nuvem Cloudflare D1
-    fetchWithTimeout(`/api/clients/${id}`, { method: 'DELETE' })
-      .then((res) => {
-        onCloudSynced?.(res.ok);
-      })
-      .catch((err) => {
-        console.warn('Erro ao excluir cliente no D1:', err);
-        onCloudSynced?.(false);
-      });
+    void this.syncAfterMutation(
+      `/api/clients/${id}`,
+      { method: 'DELETE' },
+      'Erro ao excluir cliente no D1',
+      onCloudSynced
+    );
   },
 
   archiveClient(id: string, archive = true): Client {
@@ -312,23 +448,16 @@ export const StorageService = {
     appointments.unshift(newAppointment);
     saveToStorage(STORAGE_KEYS.APPOINTMENTS, appointments);
 
-    // Salva na nuvem Cloudflare D1
-    fetchWithTimeout('/api/appointments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newAppointment),
-    })
-      .then((res) => {
-        if (res.ok) {
-          onCloudSynced?.(true);
-        } else {
-          onCloudSynced?.(false);
-        }
-      })
-      .catch((err) => {
-        console.warn('Erro ao salvar atendimento no D1:', err);
-        onCloudSynced?.(false);
-      });
+    void this.syncAfterMutation(
+      '/api/appointments',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newAppointment),
+      },
+      'Erro ao salvar atendimento no D1',
+      onCloudSynced
+    );
 
     // Atualiza updatedAt da cliente
     try {
@@ -359,23 +488,16 @@ export const StorageService = {
     appointments[index] = updated;
     saveToStorage(STORAGE_KEYS.APPOINTMENTS, appointments);
 
-    // Atualiza na nuvem Cloudflare D1
-    fetchWithTimeout('/api/appointments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updated),
-    })
-      .then((res) => {
-        if (res.ok) {
-          onCloudSynced?.(true);
-        } else {
-          onCloudSynced?.(false);
-        }
-      })
-      .catch((err) => {
-        console.warn('Erro ao atualizar atendimento no D1:', err);
-        onCloudSynced?.(false);
-      });
+    void this.syncAfterMutation(
+      '/api/appointments',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      },
+      'Erro ao atualizar atendimento no D1',
+      onCloudSynced
+    );
 
     return updated;
   },
@@ -384,15 +506,12 @@ export const StorageService = {
     const appointments = this.getAppointments().filter((a) => a.id !== id);
     saveToStorage(STORAGE_KEYS.APPOINTMENTS, appointments);
 
-    // Exclui na nuvem Cloudflare D1
-    fetchWithTimeout(`/api/appointments/${id}`, { method: 'DELETE' })
-      .then((res) => {
-        onCloudSynced?.(res.ok);
-      })
-      .catch((err) => {
-        console.warn('Erro ao excluir atendimento no D1:', err);
-        onCloudSynced?.(false);
-      });
+    void this.syncAfterMutation(
+      `/api/appointments/${id}`,
+      { method: 'DELETE' },
+      'Erro ao excluir atendimento no D1',
+      onCloudSynced
+    );
   },
 
   // -------------------------------------------------------------
@@ -422,23 +541,16 @@ export const StorageService = {
     products.unshift(newProduct);
     saveToStorage(STORAGE_KEYS.PRODUCTS, products);
 
-    // Salva na nuvem Cloudflare D1
-    fetchWithTimeout('/api/products', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newProduct),
-    })
-      .then((res) => {
-        if (res.ok) {
-          onCloudSynced?.(true);
-        } else {
-          onCloudSynced?.(false);
-        }
-      })
-      .catch((err) => {
-        console.warn('Erro ao salvar produto no D1:', err);
-        onCloudSynced?.(false);
-      });
+    void this.syncAfterMutation(
+      '/api/products',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newProduct),
+      },
+      'Erro ao salvar produto no D1',
+      onCloudSynced
+    );
 
     return newProduct;
   },
@@ -461,23 +573,16 @@ export const StorageService = {
     products[index] = updated;
     saveToStorage(STORAGE_KEYS.PRODUCTS, products);
 
-    // Atualiza na nuvem Cloudflare D1
-    fetchWithTimeout('/api/products', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updated),
-    })
-      .then((res) => {
-        if (res.ok) {
-          onCloudSynced?.(true);
-        } else {
-          onCloudSynced?.(false);
-        }
-      })
-      .catch((err) => {
-        console.warn('Erro ao atualizar produto no D1:', err);
-        onCloudSynced?.(false);
-      });
+    void this.syncAfterMutation(
+      '/api/products',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      },
+      'Erro ao atualizar produto no D1',
+      onCloudSynced
+    );
 
     return updated;
   },
@@ -486,15 +591,12 @@ export const StorageService = {
     const products = this.getProducts().filter((p) => p.id !== id);
     saveToStorage(STORAGE_KEYS.PRODUCTS, products);
 
-    // Exclui na nuvem Cloudflare D1
-    fetchWithTimeout(`/api/products/${id}`, { method: 'DELETE' })
-      .then((res) => {
-        onCloudSynced?.(res.ok);
-      })
-      .catch((err) => {
-        console.warn('Erro ao excluir produto no D1:', err);
-        onCloudSynced?.(false);
-      });
+    void this.syncAfterMutation(
+      `/api/products/${id}`,
+      { method: 'DELETE' },
+      'Erro ao excluir produto no D1',
+      onCloudSynced
+    );
   },
 
   // -------------------------------------------------------------
@@ -514,12 +616,15 @@ export const StorageService = {
     const updated = { ...current, ...updates };
     saveToStorage(STORAGE_KEYS.SETTINGS, updated);
 
-    // Atualiza na nuvem Cloudflare D1
-    fetchWithTimeout('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updated),
-    }).catch((err) => console.warn('Erro ao salvar configurações no D1:', err));
+    void this.syncAfterMutation(
+      '/api/settings',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      },
+      'Erro ao salvar configurações no D1'
+    );
 
     return updated;
   },
